@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# sfml-new — Generador de proyectos C++ + SFML 3 (CMake) para Linux
+set -euo pipefail
+
+SFML_TAG="3.0.2"
+MODE="fetch"     # fetch | system
+GIT=1
+BUILD=0
+
+usage() {
+  cat <<EOF
+Uso: $(basename "$0") <nombre> [opciones]
+
+Opciones:
+  -s, --system        Usar SFML instalado en el sistema (find_package) en vez de descargarlo
+  -t, --tag <ver>     Versión de SFML a descargar con FetchContent (por defecto: $SFML_TAG)
+  -b, --build         Compilar el proyecto tras generarlo
+      --no-git        No inicializar repositorio git
+  -h, --help          Mostrar esta ayuda
+
+Ejemplo:
+  $(basename "$0") mi_juego --build
+EOF
+}
+
+[[ $# -eq 0 ]] && { usage; exit 1; }
+
+NAME=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -s|--system) MODE="system" ;;
+    -t|--tag) SFML_TAG="${2:?falta versión}"; shift ;;
+    -b|--build) BUILD=1 ;;
+    --no-git) GIT=0 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "Opción desconocida: $1" >&2; usage; exit 1 ;;
+    *) NAME="$1" ;;
+  esac
+  shift
+done
+
+[[ -z "$NAME" ]] && { echo "Falta el nombre del proyecto" >&2; exit 1; }
+[[ "$NAME" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || { echo "Nombre inválido: $NAME" >&2; exit 1; }
+[[ -e "$NAME" ]] && { echo "Ya existe '$NAME'" >&2; exit 1; }
+
+command -v cmake >/dev/null || echo "Aviso: cmake no está instalado (sudo apt install cmake g++)" >&2
+
+mkdir -p "$NAME"/{src,include,assets}
+cd "$NAME"
+
+# ---------- CMakeLists.txt ----------
+if [[ "$MODE" == "fetch" ]]; then
+  SFML_BLOCK=$(cat <<EOF
+include(FetchContent)
+FetchContent_Declare(SFML
+    GIT_REPOSITORY https://github.com/SFML/SFML.git
+    GIT_TAG ${SFML_TAG}
+    GIT_SHALLOW ON
+    EXCLUDE_FROM_ALL
+    SYSTEM)
+FetchContent_MakeAvailable(SFML)
+EOF
+)
+else
+  SFML_BLOCK='find_package(SFML 3 REQUIRED COMPONENTS Graphics Window System Audio)'
+fi
+
+cat > CMakeLists.txt <<EOF
+cmake_minimum_required(VERSION 3.28)
+project(${NAME} LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+${SFML_BLOCK}
+
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
+add_executable(\${PROJECT_NAME} \${SOURCES})
+target_include_directories(\${PROJECT_NAME} PRIVATE include)
+target_link_libraries(\${PROJECT_NAME} PRIVATE SFML::Graphics SFML::Window SFML::System SFML::Audio)
+target_compile_options(\${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
+
+# Copia la carpeta assets junto al ejecutable
+add_custom_command(TARGET \${PROJECT_NAME} POST_BUILD
+    COMMAND \${CMAKE_COMMAND} -E copy_directory
+            \${CMAKE_SOURCE_DIR}/assets \$<TARGET_FILE_DIR:\${PROJECT_NAME}>/assets)
+EOF
+
+# ---------- Código ----------
+cat > include/Game.hpp <<'EOF'
+#pragma once
+#include <SFML/Graphics.hpp>
+
+class Game {
+public:
+    Game();
+    void run();
+
+private:
+    void processEvents();
+    void update(sf::Time dt);
+    void render();
+
+    sf::RenderWindow window;
+    sf::CircleShape player;
+};
+EOF
+
+cat > src/Game.cpp <<'EOF'
+#include "Game.hpp"
+
+Game::Game()
+    : window(sf::VideoMode({800u, 600u}), "SFML Game"), player(30.f) {
+    window.setFramerateLimit(60);
+    player.setFillColor(sf::Color::Green);
+    player.setOrigin({30.f, 30.f});
+    player.setPosition({400.f, 300.f});
+}
+
+void Game::run() {
+    sf::Clock clock;
+    while (window.isOpen()) {
+        processEvents();
+        update(clock.restart());
+        render();
+    }
+}
+
+void Game::processEvents() {
+    while (const std::optional event = window.pollEvent()) {
+        if (event->is<sf::Event::Closed>())
+            window.close();
+        else if (const auto* key = event->getIf<sf::Event::KeyPressed>())
+            if (key->scancode == sf::Keyboard::Scancode::Escape)
+                window.close();
+    }
+}
+
+void Game::update(sf::Time dt) {
+    constexpr float speed = 300.f;
+    sf::Vector2f dir;
+    using sf::Keyboard::isKeyPressed;
+    using K = sf::Keyboard::Key;
+    if (isKeyPressed(K::Left)  || isKeyPressed(K::A)) dir.x -= 1.f;
+    if (isKeyPressed(K::Right) || isKeyPressed(K::D)) dir.x += 1.f;
+    if (isKeyPressed(K::Up)    || isKeyPressed(K::W)) dir.y -= 1.f;
+    if (isKeyPressed(K::Down)  || isKeyPressed(K::S)) dir.y += 1.f;
+    player.move(dir * speed * dt.asSeconds());
+}
+
+void Game::render() {
+    window.clear(sf::Color(30, 30, 40));
+    window.draw(player);
+    window.display();
+}
+EOF
+
+cat > src/main.cpp <<'EOF'
+#include "Game.hpp"
+
+int main() {
+    Game game;
+    game.run();
+    return 0;
+}
+EOF
+
+touch assets/.gitkeep
+
+# ---------- Utilidades ----------
+cat > .gitignore <<'EOF'
+build/
+.cache/
+compile_commands.json
+EOF
+
+cat > run.sh <<EOF
+#!/usr/bin/env bash
+set -e
+cd "\$(dirname "\$0")"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=\${1:-Debug}
+cmake --build build -j"\$(nproc)"
+./build/${NAME}
+EOF
+chmod +x run.sh
+
+cat > README.md <<EOF
+# ${NAME}
+
+Proyecto C++17 + SFML 3 generado con \`sfml-new\`.
+
+\`\`\`bash
+./run.sh            # compila (Debug) y ejecuta
+./run.sh Release    # compila en Release y ejecuta
+\`\`\`
+EOF
+
+if [[ "$MODE" == "fetch" ]]; then
+  cat >> README.md <<'EOF'
+
+SFML se descarga y compila automáticamente. Dependencias del sistema (Debian/Ubuntu):
+
+```bash
+sudo apt install build-essential cmake git libxrandr-dev libxcursor-dev libxi-dev \
+  libudev-dev libfreetype-dev libflac-dev libvorbis-dev libgl1-mesa-dev libegl1-mesa-dev
+```
+EOF
+fi
+
+[[ $GIT -eq 1 ]] && command -v git >/dev/null && git init -q && git add . && \
+  git -c user.name="${USER:-dev}" -c user.email="dev@localhost" commit -qm "Proyecto inicial" 2>/dev/null || true
+
+echo "✔ Proyecto '$NAME' creado ($MODE, SFML ${SFML_TAG})"
+if [[ $BUILD -eq 1 ]]; then
+  cmake -S . -B build && cmake --build build -j"$(nproc)"
+  echo "✔ Compilado: $NAME/build/$NAME"
+else
+  echo "  cd $NAME && ./run.sh"
+fi
